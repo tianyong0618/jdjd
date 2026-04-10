@@ -1,0 +1,103 @@
+{
+  "general": {
+    "package_name": "com.jingdong.app.mall",
+    "activity_name": "com.jingdong.app.mall.main.MainActivity",
+    "emulator_name": "pingan",
+    "screenshot_dir": "../screenshots"
+  },
+  "adb": {
+    "common_paths": [
+      "adb",
+      "/Users/tianyong/Library/Android/sdk/platform-tools/adb",
+      "~/Library/Android/sdk/platform-tools/adb",
+      "C:\\Users\\{USERNAME}\\AppData\\Local\\Android\\Sdk\\platform-tools\\adb.exe",
+      "/usr/local/share/android-sdk/platform-tools/adb"
+    ]
+  },
+  "emulator": {
+    "paths": {
+      "darwin": [
+        "~/Library/Android/sdk/emulator/emulator",
+        "/usr/local/share/android-sdk/emulator/emulator",
+        "/opt/android-sdk/emulator/emulator"
+      ],
+      "windows": [
+        "C:\\Users\\{USERNAME}\\AppData\\Local\\Android\\Sdk\\emulator\\emulator.exe",
+        "D:\\Android\\Sdk\\emulator\\emulator.exe"
+      ],
+      "linux": [
+        "~/Android/Sdk/emulator/emulator",
+        "/usr/local/android-sdk/emulator/emulator",
+        "/opt/android-sdk/emulator/emulator"
+      ]
+    },
+    "creation": {
+      "device": "pixel",
+      "system_image": "system-images;android-30;google_apis;x86_64",
+      "sdcard_size": "1024M"
+    }
+  },
+  "coordinates": {
+    "home_button": [
+      [540, 2200],
+      [540, 2250],
+      [540, 2300]
+    ],
+    "mine_tab": [
+      [1000, 2200],
+      [1000, 2250],
+      [1000, 2300]
+    ],
+    "jingdou_entry": [
+      [500, 800],
+      [550, 850],
+      [600, 900]
+    ]
+  },
+  "sleep_times": {
+    "emulator_start": 30,
+    "app_start": 10,
+    "ui_dump": 1,
+    "page_load": 3,
+    "click_wait": 2,
+    "task_wait": 5
+  },
+  "app": {
+    "download_url": "https://jdappdown.jd.com/android/jdmall/jdmall.apk",
+    "temp_path": "../temp/jingdong.apk"
+  },
+  "log": {
+    "level": "debug"
+  },
+  "screenshot": {
+    "enabled": false,
+    "debug": true,
+    "compress": true,
+    "quality": 50
+  },
+  "schedule": {
+    "enabled": true,
+    "daily_time": "09:00",
+    "retry_count": 3,
+    "retry_interval": 300
+  },
+  "tasks": {
+    "signin": {
+      "enabled": true,
+      "priority": 1
+    },
+    "browse": {
+      "enabled": true,
+      "priority": 2,
+      "max_tasks": 5
+    },
+    "games": {
+      "enabled": true,
+      "priority": 3
+    },
+    "other": {
+      "enabled": true,
+      "priority": 4
+    }
+  }
+}

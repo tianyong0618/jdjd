@@ -1,0 +1,181 @@
+{
+  "tasks": [
+    {
+      "id": "signin",
+      "name": "每日签到",
+      "enabled": true,
+      "path": "我的 -> 更多 -> 立即领",
+      "schedule": "daily",
+      "last_success_time": "2026-04-02 17:57:58",
+      "bean_amount": 5,
+      "priority": 1
+    },
+    {
+      "id": "browse",
+      "name": "浏览商品",
+      "enabled": true,
+      "path": "我的 -> 京豆 -> 浏览任务",
+      "schedule": "daily",
+      "last_success_time": "2026-04-02 17:58:55",
+      "bean_amount": 20,
+      "priority": 2,
+      "max_tasks": 10,
+      "browse_duration": 10
+    },
+    {
+      "id": "games",
+      "name": "游戏任务",
+      "enabled": true,
+      "path": "我的 -> 京豆 -> 游戏任务",
+      "schedule": "daily",
+      "last_success_time": "2026-04-02 18:01:26",
+      "bean_amount": 15,
+      "priority": 3
+    },
+    {
+      "id": "cashback",
+      "name": "购物返豆",
+      "enabled": true,
+      "path": "我的 -> 京豆 -> 购物返豆",
+      "schedule": "daily",
+      "last_success_time": "",
+      "bean_amount": 10,
+      "priority": 4
+    },
+    {
+      "id": "time_limited",
+      "name": "限时活动",
+      "enabled": true,
+      "path": "我的 -> 京豆 -> 限时活动",
+      "schedule": "daily",
+      "last_success_time": "",
+      "bean_amount": 15,
+      "priority": 5
+    },
+    {
+      "id": "bean_planting",
+      "name": "种豆得豆",
+      "enabled": true,
+      "path": "我的 -> 京豆 -> 种豆得豆",
+      "schedule": "daily",
+      "last_success_time": "",
+      "bean_amount": 10,
+      "priority": 6
+    },
+    {
+      "id": "farm",
+      "name": "东东农场",
+      "enabled": true,
+      "path": "我的 -> 京豆 -> 东东农场",
+      "schedule": "daily",
+      "last_success_time": "",
+      "bean_amount": 8,
+      "priority": 7
+    },
+    {
+      "id": "pets",
+      "name": "宠汪汪",
+      "enabled": true,
+      "path": "我的 -> 京豆 -> 宠汪汪",
+      "schedule": "daily",
+      "last_success_time": "",
+      "bean_amount": 8,
+      "priority": 8
+    },
+    {
+      "id": "joy_manor",
+      "name": "汪汪庄园",
+      "enabled": true,
+      "path": "我的 -> 京豆 -> 汪汪庄园",
+      "schedule": "daily",
+      "last_success_time": "",
+      "bean_amount": 8,
+      "priority": 9
+    },
+    {
+      "id": "mini_games",
+      "name": "京东小游戏",
+      "enabled": true,
+      "path": "我的 -> 京豆 -> 京东小游戏",
+      "schedule": "daily",
+      "last_success_time": "",
+      "bean_amount": 12,
+      "priority": 10
+    },
+    {
+      "id": "live_stream",
+      "name": "直播互动",
+      "enabled": true,
+      "path": "我的 -> 京豆 -> 直播互动",
+      "schedule": "daily",
+      "last_success_time": "",
+      "bean_amount": 8,
+      "priority": 11
+    },
+    {
+      "id": "new_product",
+      "name": "新品预约",
+      "enabled": true,
+      "path": "我的 -> 京豆 -> 新品预约",
+      "schedule": "daily",
+      "last_success_time": "",
+      "bean_amount": 5,
+      "priority": 12
+    },
+    {
+      "id": "store_signin",
+      "name": "进店领豆",
+      "enabled": false,
+      "path": "「领京豆」页面下方「进店领豆」专区",
+      "schedule": "daily",
+      "last_success_time": "",
+      "bean_amount": 5,
+      "priority": 13
+    },
+    {
+      "id": "daily_beans",
+      "name": "天天领豆",
+      "enabled": false,
+      "schedule": "daily",
+      "last_success_time": "",
+      "bean_amount": 10,
+      "priority": 14
+    },
+    {
+      "id": "brand_signin",
+      "name": "品牌闪购签到",
+      "enabled": false,
+      "schedule": "daily",
+      "last_success_time": "",
+      "bean_amount": 2,
+      "priority": 15
+    },
+    {
+      "id": "share",
+      "name": "分享任务",
+      "enabled": false,
+      "schedule": "daily",
+      "last_success_time": "",
+      "bean_amount": 10,
+      "priority": 16
+    },
+    {
+      "id": "collect",
+      "name": "收藏任务",
+      "enabled": false,
+      "schedule": "daily",
+      "last_success_time": "2026-04-02 17:49:14",
+      "bean_amount": 8,
+      "priority": 17
+    },
+    {
+      "id": "cart",
+      "name": "加购任务",
+      "enabled": false,
+      "schedule": "daily",
+      "last_success_time": "",
+      "bean_amount": 12,
+      "priority": 18
+    }
+  ]
+}
