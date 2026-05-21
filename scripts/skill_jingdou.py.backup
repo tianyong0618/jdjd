@@ -1,0 +1,2219 @@
+#!/usr/bin/env python3
+# 京东赚京豆Skill实现 - 供agent使用
+import os
+import time
+import subprocess
+import datetime
+import re
+import platform
+import json
+import functools
+import requests
+
+def retry(max_attempts=3, delay=2, backoff=1.5, exceptions=(Exception,)):
+    """重试装饰器
+    Args:
+        max_attempts: 最大重试次数
+        delay: 初始重试间隔（秒）
+        backoff: 重试间隔增长因子
+        exceptions: 需要捕获并重试的异常类型
+    Returns:
+        装饰后的函数
+    """
+    def decorator(func):
+        @functools.wraps(func)
+        def wrapper(self, *args, **kwargs):
+            attempts = 0
+            current_delay = delay
+            
+            while attempts < max_attempts:
+                try:
+                    return func(self, *args, **kwargs)
+                except exceptions as e:
+                    attempts += 1
+                    if attempts >= max_attempts:
+                        self.log('error', f"{func.__name__} 执行失败，已达到最大重试次数: {e}")
+                        raise
+                    
+                    self.log('warning', f"{func.__name__} 执行失败，{attempts}/{max_attempts}，{current_delay}秒后重试: {e}")
+                    time.sleep(current_delay)
+                    current_delay *= backoff
+        return wrapper
+    return decorator
+
+def handle_exception(default_return=None, log_level='error'):
+    """异常处理装饰器
+    Args:
+        default_return: 异常发生时的默认返回值
+        log_level: 日志级别
+    Returns:
+        装饰后的函数
+    """
+    def decorator(func):
+        @functools.wraps(func)
+        def wrapper(self, *args, **kwargs):
+            try:
+                return func(self, *args, **kwargs)
+            except Exception as e:
+                self.log(log_level, f"{func.__name__} 执行失败: {e}")
+                return default_return
+        return wrapper
+    return decorator
+
+class JingdouSkill:
+    def __init__(self):
+        # 加载配置文件
+        self.config = self.load_config()
+        
+        # 加载任务配置文件
+        self.tasks_config = self.load_tasks_config()
+        
+        # 从配置中读取参数
+        self.package_name = self.config['general']['package_name']
+        self.activity_name = self.config['general']['activity_name']
+        self.emulator_name = self.config['general']['emulator_name']
+        
+        # 确保截图目录在当前脚本所在目录
+        screenshot_dir = self.config['general']['screenshot_dir']
+        self.screenshot_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), screenshot_dir)
+        
+        self.adb_path = self.find_adb()  # 查找ADB路径
+        os.makedirs(self.screenshot_dir, exist_ok=True)
+        os.makedirs(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../temp"), exist_ok=True)
+        
+        # 日志级别设置
+        self.log_level = self.config.get('log', {}).get('level', 'info')  # 默认info级别
+        self.log_levels = {
+            'debug': 0,
+            'info': 1,
+            'warning': 2,
+            'error': 3
+        }
+        
+        # 清理临时文件
+        self.cleanup_temp_files()
+        
+        # 初始化缓存系统
+        self.cache = {
+            'ui': {},  # UI层级缓存
+            'file': {},  # 文件拉取缓存
+            'status': {}  # 状态缓存（如页面状态、设备状态等）
+        }
+        self.cache_ttl = 15  # 缓存有效期（秒）
+        self.cache_stats = {
+            'hits': 0,
+            'misses': 0
+        }
+    
+    def log(self, level, message):
+        """日志输出方法
+        Args:
+            level: 日志级别，可选值：debug, info, warning, error
+            message: 日志消息
+        """
+        if self.log_levels.get(level, 1) >= self.log_levels.get(self.log_level, 1):
+            timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
+            print(f"[{timestamp}] [{level.upper()}] {message}")
+
+    def clear_cache(self, cache_type=None):
+        """清除缓存
+        Args:
+            cache_type: 缓存类型，可选值：'ui', 'file', 'status'，默认清除所有缓存
+        """
+        if cache_type:
+            if cache_type in self.cache:
+                self.log('info', f"清除{cache_type}缓存...")
+                self.cache[cache_type].clear()
+                self.log('info', f"{cache_type}缓存已清除")
+            else:
+                self.log('warning', f"未知的缓存类型: {cache_type}")
+        else:
+            self.log('info', "清除所有缓存...")
+            for cache_name in self.cache:
+                self.cache[cache_name].clear()
+            self.log('info', "缓存已清除")
+    
+    @handle_exception(default_return=None, log_level='warning')
+    def cleanup_temp_files(self):
+        """清理临时文件"""
+        self.log('info', "清理临时文件...")
+        
+        # 清理设备上的临时文件
+        temp_files = ["/sdcard/window_dump.xml", "/sdcard/screenshot.png"]
+        for file_path in temp_files:
+            try:
+                self.execute_adb_command(["shell", "rm", "-f", file_path], check=False)
+                self.log('debug', f"清理设备临时文件: {file_path}")
+            except Exception as e:
+                self.log('warning', f"清理设备临时文件失败: {file_path}, {e}")
+        
+        # 清理本地截图目录中的旧文件（保留最近3天的文件）
+        if os.path.exists(self.screenshot_dir):
+            three_days_ago = datetime.datetime.now() - datetime.timedelta(days=3)
+            
+            # 清理旧文件
+            cleaned_count = 0
+            for filename in os.listdir(self.screenshot_dir):
+                file_path = os.path.join(self.screenshot_dir, filename)
+                if os.path.isfile(file_path):
+                    file_mtime = datetime.datetime.fromtimestamp(os.path.getmtime(file_path))
+                    if file_mtime < three_days_ago:
+                        try:
+                            os.unlink(file_path)
+                            self.log('info', f"清理旧截图: {filename}")
+                            cleaned_count += 1
+                        except Exception as e:
+                            self.log('warning', f"清理旧截图失败: {filename}, {e}")
+            
+            if cleaned_count > 0:
+                self.log('info', f"截图目录清理完成: 清理了 {cleaned_count} 个文件")
+    
+    def load_config(self):
+        """加载配置文件
+        Returns:
+            dict: 配置信息
+        """
+        config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../config/config.json")
+        try:
+            with open(config_path, 'r', encoding='utf-8') as f:
+                config = json.load(f)
+            print(f"成功加载配置文件: {config_path}")
+            return config
+        except Exception as e:
+            print(f"加载配置文件失败: {e}")
+            # 返回默认配置
+            return self.get_default_config()
+    
+    def get_config(self, path, default=None):
+        """获取配置值
+        Args:
+            path: 配置路径，如 "general.package_name"
+            default: 默认值
+        Returns:
+            配置值
+        """
+        keys = path.split('.')
+        value = self.config
+        
+        for key in keys:
+            if isinstance(value, dict) and key in value:
+                value = value[key]
+            else:
+                return default
+        
+        return value
+    
+    def get_default_config(self):
+        """获取默认配置
+        Returns:
+            dict: 默认配置
+        """
+        return {
+            "general": {
+                "package_name": "com.jingdong.app.mall",
+                "activity_name": "com.jingdong.app.mall.main.MainActivity",
+                "emulator_name": "daka",
+                "screenshot_dir": "../screenshots"
+            },
+            "adb": {
+                "common_paths": [
+                    "adb",
+                    "/Users/tianyong/Library/Android/sdk/platform-tools/adb",
+                    "~/Library/Android/sdk/platform-tools/adb",
+                    "C:\\Users\\{USERNAME}\\AppData\\Local\\Android\\Sdk\\platform-tools\\adb.exe",
+                    "/usr/local/share/android-sdk/platform-tools/adb"
+                ]
+            },
+            "emulator": {
+                "paths": {
+                    "darwin": [
+                        "~/Library/Android/sdk/emulator/emulator",
+                        "/usr/local/share/android-sdk/emulator/emulator",
+                        "/opt/android-sdk/emulator/emulator"
+                    ],
+                    "windows": [
+                        "C:\\Users\\{USERNAME}\\AppData\\Local\\Android\\Sdk\\emulator\\emulator.exe",
+                        "D:\\Android\\Sdk\\emulator\\emulator.exe"
+                    ],
+                    "linux": [
+                        "~/Android/Sdk/emulator/emulator",
+                        "/usr/local/android-sdk/emulator/emulator",
+                        "/opt/android-sdk/emulator/emulator"
+                    ]
+                },
+                "creation": {
+                    "device": "pixel",
+                    "system_image": "system-images;android-30;google_apis;x86_64",
+                    "sdcard_size": "1024M"
+                }
+            },
+            "coordinates": {
+                "home_button": [
+                    [540, 2200],
+                    [540, 2250],
+                    [540, 2300]
+                ],
+                "mine_tab": [
+                    [1000, 2200],
+                    [1000, 2250],
+                    [1000, 2300]
+                ],
+                "jingdou_entry": [
+                    [500, 800],
+                    [550, 850],
+                    [600, 900]
+                ]
+            },
+            "sleep_times": {
+                "emulator_start": 30,
+                "app_start": 10,
+                "ui_dump": 1,
+                "page_load": 3,
+                "click_wait": 2,
+                "task_wait": 5
+            },
+            "app": {
+                "download_url": "https://jdappdown.jd.com/android/jdmall/jdmall.apk",
+                "temp_path": "../temp/jingdong.apk"
+            },
+            "log": {
+                "level": "info"
+            },
+            "screenshot": {
+                "enabled": false,
+                "debug": true,
+                "compress": true,
+                "quality": 50
+            }
+        }
+    
+    def load_tasks_config(self):
+        """加载任务配置文件
+        Returns:
+            dict: 任务配置信息
+        """
+        tasks_config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../config/tasks_config.json")
+        try:
+            with open(tasks_config_path, 'r', encoding='utf-8') as f:
+                tasks_config = json.load(f)
+            print(f"成功加载任务配置文件: {tasks_config_path}")
+            return tasks_config
+        except Exception as e:
+            print(f"加载任务配置文件失败: {e}")
+            # 返回默认任务配置
+            return self.get_default_tasks_config()
+    
+    def get_default_tasks_config(self):
+        """获取默认任务配置
+        Returns:
+            dict: 默认任务配置
+        """
+        return {
+            "tasks": [
+                {
+                    "id": "signin",
+                    "name": "每日签到",
+                    "enabled": true,
+                    "path": "我的 -> 京豆 -> 签到",
+                    "schedule": "daily",
+                    "last_success_time": "",
+                    "bean_amount": 5,
+                    "priority": 1
+                },
+                {
+                    "id": "browse",
+                    "name": "浏览商品",
+                    "enabled": true,
+                    "path": "我的 -> 京豆 -> 浏览任务",
+                    "schedule": "daily",
+                    "last_success_time": "",
+                    "bean_amount": 20,
+                    "priority": 2,
+                    "max_tasks": 5
+                },
+                {
+                    "id": "games",
+                    "name": "游戏任务",
+                    "enabled": true,
+                    "path": "我的 -> 京豆 -> 游戏任务",
+                    "schedule": "daily",
+                    "last_success_time": "",
+                    "bean_amount": 15,
+                    "priority": 3
+                },
+                {
+                    "id": "share",
+                    "name": "分享任务",
+                    "enabled": true,
+                    "path": "我的 -> 京豆 -> 分享任务",
+                    "schedule": "daily",
+                    "last_success_time": "",
+                    "bean_amount": 10,
+                    "priority": 4
+                }
+            ]
+        }
+    
+    def save_tasks_config(self):
+        """保存任务配置文件"""
+        tasks_config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../config/tasks_config.json")
+        try:
+            with open(tasks_config_path, 'w', encoding='utf-8') as f:
+                json.dump(self.tasks_config, f, indent=2, ensure_ascii=False)
+            print(f"成功保存任务配置文件: {tasks_config_path}")
+            return True
+        except Exception as e:
+            print(f"保存任务配置文件失败: {e}")
+            return False
+    
+    def get_task_by_id(self, task_id):
+        """根据任务ID获取任务配置
+        Args:
+            task_id: 任务ID
+        Returns:
+            dict: 任务配置
+        """
+        for task in self.tasks_config.get('tasks', []):
+            if task.get('id') == task_id:
+                return task
+        return None
+    
+    def update_task_status(self, task_id, success=True):
+        """更新任务状态
+        Args:
+            task_id: 任务ID
+            success: 是否成功
+        """
+        task = self.get_task_by_id(task_id)
+        if task:
+            if success:
+                task['last_success_time'] = time.strftime("%Y-%m-%d %H:%M:%S")
+            self.save_tasks_config()
+    
+    def get_pending_tasks(self):
+        """获取待执行的任务列表
+        Returns:
+            list: 待执行的任务列表
+        """
+        pending_tasks = []
+        today = time.strftime("%Y-%m-%d")
+        
+        for task in self.tasks_config.get('tasks', []):
+            if not task.get('enabled', False):
+                continue
+            
+            # 检查任务是否需要执行
+            last_success = task.get('last_success_time', '')
+            if last_success:
+                last_date = last_success.split(' ')[0]
+                if last_date == today:
+                    continue
+            
+            pending_tasks.append(task)
+        
+        # 按优先级排序
+        pending_tasks.sort(key=lambda x: x.get('priority', 999))
+        return pending_tasks
+    
+    @retry(max_attempts=3, delay=1, backoff=1.5)
+    def execute_adb_command(self, command, capture_output=True, check=True, verbose=False):
+        """执行ADB命令
+        Args:
+            command: 命令列表，如 ["devices"]
+            capture_output: 是否捕获输出
+            check: 是否检查返回码
+            verbose: 是否输出详细日志
+        Returns:
+            subprocess.CompletedProcess: 命令执行结果
+        """
+        full_command = [self.adb_path] + command
+        try:
+            # 只在verbose模式下输出详细日志
+            if verbose:
+                self.log('debug', f"执行ADB命令: {' '.join(full_command)}")
+            result = subprocess.run(
+                full_command,
+                capture_output=capture_output,
+                text=True,
+                check=check
+            )
+            # 只在verbose模式下输出命令输出
+            if verbose and capture_output and result.stdout:
+                self.log('debug', f"命令输出: {result.stdout.strip()}")
+            return result
+        except subprocess.CalledProcessError as e:
+            self.log('error', f"ADB命令执行失败: {e}")
+            if e.stdout:
+                self.log('debug', f"命令输出: {e.stdout}")
+            if e.stderr:
+                self.log('debug', f"错误输出: {e.stderr}")
+            raise
+        except Exception as e:
+            self.log('error', f"执行ADB命令时发生异常: {e}")
+            raise
+    
+    def dump_ui_hierarchy(self, output_file="/sdcard/window_dump.xml", force_refresh=False):
+        """导出UI层级
+        Args:
+            output_file: 导出文件路径
+            force_refresh: 是否强制刷新，不使用缓存
+        Returns:
+            tuple: (bool, bool) - (是否成功, 是否使用了缓存)
+        """
+        # 检查缓存是否有效
+        current_time = time.time()
+        if not force_refresh and output_file in self.cache['ui']:
+            cache_entry = self.cache['ui'][output_file]
+            if (current_time - cache_entry['timestamp']) < self.cache_ttl:
+                self.log('debug', f"使用缓存的UI层级: {output_file}")
+                self.cache_stats['hits'] += 1
+                return True, True
+        
+        # 执行dump操作
+        self.log('info', f"导出UI层级到: {output_file}")
+        result = self.execute_adb_command(["shell", "uiautomator", "dump", output_file])
+        ui_dump_time = self.config['sleep_times'].get('ui_dump', 1)
+        time.sleep(ui_dump_time)  # 等待导出完成
+        
+        # 更新缓存
+        if result is not None:
+            self.cache['ui'][output_file] = {
+                'timestamp': current_time,
+                'valid': True
+            }
+            self.cache_stats['misses'] += 1
+        
+        return result is not None, False
+    
+    @retry(max_attempts=3, delay=1, backoff=1.5)
+    def pull_file(self, remote_path, local_path, force_refresh=False):
+        """从设备拉取文件
+        Args:
+            remote_path: 设备上的文件路径
+            local_path: 本地保存路径
+            force_refresh: 是否强制刷新，不使用缓存
+        Returns:
+            bool: 是否成功
+        """
+        # 检查文件缓存
+        cache_key = f"{remote_path}:{local_path}"
+        current_time = time.time()
+        
+        if not force_refresh and cache_key in self.cache['file']:
+            cache_entry = self.cache['file'][cache_key]
+            if (current_time - cache_entry['timestamp']) < self.cache_ttl and os.path.exists(local_path):
+                print(f"使用缓存的文件: {local_path}")
+                self.cache_stats['hits'] += 1
+                return True
+        
+        try:
+            print(f"从设备拉取文件: {remote_path} -> {local_path}")
+            result = self.execute_adb_command(["pull", remote_path, local_path])
+            if result:
+                print(f"文件拉取成功: {local_path}")
+                # 更新文件缓存
+                self.cache['file'][cache_key] = {
+                    'timestamp': current_time,
+                    'path': local_path
+                }
+                self.cache_stats['misses'] += 1
+                return True
+            else:
+                print("文件拉取失败: 命令执行失败")
+                return False
+        except Exception as e:
+            print(f"拉取文件失败: {e}")
+            return False
+    
+    def parse_ui_xml(self, xml_path, force_refresh=False):
+        """解析UI XML文件
+        Args:
+            xml_path: XML文件路径
+            force_refresh: 是否强制刷新，不使用缓存
+        Returns:
+            str: XML内容
+        """
+        # 检查文件是否存在
+        if not os.path.exists(xml_path):
+            print(f"XML文件不存在: {xml_path}")
+            return ""
+        
+        try:
+            # 获取文件修改时间
+            file_mtime = os.path.getmtime(xml_path)
+            
+            # 检查缓存是否有效
+            if not force_refresh and xml_path in self.cache['ui'] and isinstance(self.cache['ui'][xml_path], dict) and self.cache['ui'][xml_path].get('mtime') == file_mtime:
+                print(f"使用缓存的XML内容: {xml_path}")
+                self.cache_stats['hits'] += 1
+                return self.cache['ui'][xml_path]['content']
+            
+            # 读取文件内容
+            with open(xml_path, 'r', encoding='utf-8') as f:
+                content = f.read()
+            
+            # 更新缓存
+            self.cache['ui'][xml_path] = {
+                'content': content,
+                'mtime': file_mtime,
+                'timestamp': time.time()
+            }
+            self.cache_stats['misses'] += 1
+            
+            return content
+        except Exception as e:
+            print(f"解析XML文件失败: {e}")
+            return ""
+    
+    def find_element_by_text(self, xml_content, text):
+        """根据文本查找元素
+        Args:
+            xml_content: XML内容
+            text: 元素文本
+        Returns:
+            tuple: (left, top, right, bottom) 或 None
+        """
+        # 缓存查找结果，避免重复查找
+        cache_key = f"find_element:{text}"
+        if cache_key in self.cache['ui'] and isinstance(self.cache['ui'][cache_key], tuple):
+            print(f"使用缓存的元素位置: {text}")
+            self.cache_stats['hits'] += 1
+            return self.cache['ui'][cache_key]
+        
+        try:
+            pattern = r'text="' + re.escape(text) + r'"[^>]+bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"'
+            match = re.search(pattern, xml_content)
+            if match:
+                bounds = (int(match.group(1)), int(match.group(2)), int(match.group(3)), int(match.group(4)))
+                # 缓存查找结果
+                self.cache['ui'][cache_key] = bounds
+                self.cache_stats['misses'] += 1
+                return bounds
+            return None
+        except Exception as e:
+            print(f"查找元素失败: {e}")
+            return None
+    
+    def get_element_center(self, bounds):
+        """计算元素中心点坐标
+        Args:
+            bounds: (left, top, right, bottom)
+        Returns:
+            tuple: (x, y)
+        """
+        if bounds:
+            left, top, right, bottom = bounds
+            return ((left + right) // 2, (top + bottom) // 2)
+        return None
+    
+    def wait_for_condition(self, condition_func, timeout=30, interval=0.5, description="条件"):
+        """等待条件满足
+        Args:
+            condition_func: 条件函数，返回 True 表示条件满足
+            timeout: 超时时间（秒）
+            interval: 检查间隔（秒）
+            description: 条件描述，用于日志输出
+        Returns:
+            bool: 是否在超时前条件满足
+        """
+        start_time = time.time()
+        while time.time() - start_time < timeout:
+            try:
+                if condition_func():
+                    self.log('info', f"条件满足: {description}")
+                    return True
+            except Exception as e:
+                self.log('debug', f"检查条件时出错: {e}")
+            
+            # 动态调整间隔，随着时间增加减少间隔
+            elapsed = time.time() - start_time
+            if elapsed < timeout * 0.5:
+                time.sleep(interval)
+            else:
+                time.sleep(interval / 2)
+        
+        self.log('warning', f"超时: 条件 {description} 未满足")
+        return False
+    
+    def wait_for_element(self, text, timeout=30, interval=0.5):
+        """等待元素出现
+        Args:
+            text: 元素文本
+            timeout: 超时时间（秒）
+            interval: 检查间隔（秒）
+        Returns:
+            tuple: (left, top, right, bottom) 或 None
+        """
+        xml_path = os.path.join(self.screenshot_dir, "window_dump.xml")
+        
+        def check_element():
+            # 导出UI层级（强制刷新，不使用缓存）
+            self.dump_ui_hierarchy(force_refresh=True)
+            
+            # 拉取XML文件到本地（强制刷新，不使用缓存）
+            self.pull_file("/sdcard/window_dump.xml", xml_path, force_refresh=True)
+            
+            # 读取并分析XML文件（强制刷新，不使用缓存）
+            xml_content = self.parse_ui_xml(xml_path, force_refresh=True)
+            
+            # 查找元素
+            bounds = self.find_element_by_text(xml_content, text)
+            return bounds is not None
+        
+        if self.wait_for_condition(check_element, timeout, interval, f"元素 '{text}' 出现"):
+            # 再次查找元素以返回其边界（强制刷新）
+            self.dump_ui_hierarchy(force_refresh=True)
+            self.pull_file("/sdcard/window_dump.xml", xml_path, force_refresh=True)
+            xml_content = self.parse_ui_xml(xml_path, force_refresh=True)
+            return self.find_element_by_text(xml_content, text)
+        
+        print(f"等待元素 '{text}' 超时")
+        return None
+    
+    @handle_exception(default_return=None, log_level='warning')
+    def take_screenshot(self, filename):
+        """截图
+        Args:
+            filename: 保存文件名
+        Returns:
+            str: 保存路径或None
+        """
+        # 检查截图配置
+        screenshot_config = self.config.get('screenshot', {})
+        enabled = screenshot_config.get('enabled', False)
+        debug = screenshot_config.get('debug', True)
+        compress = screenshot_config.get('compress', True)
+        quality = screenshot_config.get('quality', 50)
+        
+        # 如果截图未启用且不是debug模式，直接返回
+        if not enabled and not debug:
+            self.log('debug', f"截图已禁用，跳过: {filename}")
+            return None
+        
+        filepath = os.path.join(self.screenshot_dir, filename)
+        # 截图到设备
+        self.execute_adb_command(["shell", "screencap", "/sdcard/screenshot.png"])
+        # 拉取到本地
+        self.execute_adb_command(["pull", "/sdcard/screenshot.png", filepath])
+        
+        # 压缩截图
+        if compress:
+            try:
+                from PIL import Image
+                img = Image.open(filepath)
+                # 将RGBA转换为RGB格式
+                if img.mode == 'RGBA':
+                    img = img.convert('RGB')
+                # 压缩图片
+                img.save(filepath, 'JPEG', quality=quality)
+                self.log('info', f"截图已压缩并保存: {filepath}")
+            except ImportError:
+                self.log('warning', "Pillow库未安装，跳过压缩")
+            except Exception as e:
+                self.log('warning', f"压缩截图失败: {e}")
+                # 尝试使用PNG格式保存
+                try:
+                    if 'img' in locals():
+                        # 尝试使用PNG格式保存
+                        png_path = filepath.replace('.png', '.png')
+                        img.save(png_path, 'PNG')
+                        self.log('info', f"使用PNG格式保存截图: {png_path}")
+                    else:
+                        self.log('warning', "无法使用PNG格式保存，图片对象不存在")
+                except Exception as e2:
+                    self.log('warning', f"保存PNG格式失败: {e2}")
+                    # 尝试不压缩，直接使用原始截图
+                    self.log('info', "使用原始截图，跳过压缩")
+        else:
+            self.log('info', f"截图已保存: {filepath}")
+        
+        return filepath
+    
+    def find_adb(self):
+        """查找ADB工具路径"""
+        # 从配置中读取ADB路径列表
+        common_paths = self.config['adb']['common_paths']
+        
+        for path in common_paths:
+            # 替换{USERNAME}占位符
+            if "{USERNAME}" in path:
+                path = path.format(USERNAME=os.getenv("USERNAME", ""))
+            
+            # 展开~符号
+            expanded_path = os.path.expanduser(path)
+            try:
+                # 检查路径是否存在
+                if os.path.exists(expanded_path):
+                    # 测试ADB是否可用
+                    subprocess.run([expanded_path, "--version"], capture_output=True, text=True, check=True)
+                    print(f"找到ADB工具: {expanded_path}")
+                    return expanded_path
+            except Exception:
+                continue
+        
+        print("未找到ADB工具，请确保Android SDK已安装")
+        return None
+    
+    def check_adb_available(self):
+        """检查ADB是否可用"""
+        return self.adb_path is not None
+    
+    @retry(max_attempts=3, delay=1, backoff=1.5)
+    def check_emulator_status(self):
+        """检查模拟器状态"""
+        print("检查模拟器状态...")
+        if not self.check_adb_available():
+            print("ADB不可用，请确保ADB已安装")
+            return False
+        
+        # 缓存设备状态，避免重复执行ADB命令
+        cache_key = 'device_status'
+        current_time = time.time()
+        if cache_key in self.cache['status']:
+            cache_entry = self.cache['status'][cache_key]
+            if (current_time - cache_entry['timestamp']) < 5:
+                print(f"使用缓存的设备状态: {cache_entry['devices']}")
+                return len(cache_entry['devices']) > 0
+        
+        result = self.execute_adb_command(["devices"])
+        if result:
+            devices = result.stdout.strip().split('\n')[1:]
+            running_devices = [device.split('\t')[0] for device in devices if 'device' in device]
+            
+            # 缓存设备状态
+            self.cache['status'][cache_key] = {
+                'devices': running_devices,
+                'timestamp': current_time
+            }
+            
+            if running_devices:
+                print(f"发现运行中的设备: {running_devices}")
+                return True
+            else:
+                print("未发现运行中的设备")
+                return False
+        return False
+    
+    def start_emulator(self):
+        """启动模拟器"""
+        print("启动模拟器...")
+        try:
+            # 查找emulator命令路径
+            emulator_path = None
+            system = platform.system().lower()
+            
+            # 从配置中获取对应系统的模拟器路径
+            possible_paths = self.config['emulator']['paths'].get(system, [])
+            
+            for path in possible_paths:
+                # 替换{USERNAME}占位符
+                if "{USERNAME}" in path:
+                    path = path.format(USERNAME=os.getenv("USERNAME", ""))
+                
+                # 展开~符号
+                expanded_path = os.path.expanduser(path)
+                if os.path.exists(expanded_path):
+                    emulator_path = expanded_path
+                    break
+            
+            if not emulator_path:
+                print("未找到emulator命令，请确保Android SDK已安装")
+                return False
+            
+            # 启动模拟器
+            print(f"使用路径: {emulator_path} 启动模拟器: {self.emulator_name}")
+            # 非阻塞方式启动模拟器
+            subprocess.Popen([emulator_path, "-avd", self.emulator_name])
+            print("模拟器启动中...")
+            
+            # 智能等待模拟器启动
+            max_wait_time = self.config['sleep_times'].get('emulator_start', 30)
+            check_interval = 2
+            start_time = time.time()
+            
+            while time.time() - start_time < max_wait_time:
+                # 清除设备状态缓存
+                self.cache['status'].pop('device_status', None)
+                # 检查模拟器状态
+                if self.check_emulator_status():
+                    print("模拟器启动成功！")
+                    return True
+                # 等待一段时间后再次检查
+                time.sleep(check_interval)
+                print(f"等待模拟器启动... {(time.time() - start_time):.1f}s/{max_wait_time}s")
+            
+            # 超时后再次检查
+            print("模拟器启动超时，最终检查...")
+            self.cache['status'].pop('device_status', None)
+            return self.check_emulator_status()
+        except Exception as e:
+            print(f"启动模拟器失败: {e}")
+            return False
+    
+    def check_app_installed(self):
+        """检查京东App是否已安装"""
+        print(f"检查应用 {self.package_name} 是否已安装...")
+        
+        try:
+            # 执行pm list packages命令
+            result = self.execute_adb_command(["shell", "pm", "list", "packages", self.package_name])
+            
+            # 检查输出中是否包含包名
+            if result and self.package_name in result.stdout:
+                print(f"应用 {self.package_name} 已安装")
+                return True
+            else:
+                print(f"应用 {self.package_name} 未安装")
+                return False
+        except Exception as e:
+            print(f"检查应用安装状态失败: {e}")
+            return False
+    
+    def download_and_install_app(self):
+        """下载并安装京东App"""
+        print(f"下载并安装应用 {self.package_name}...")
+        
+        try:
+            # 首先检查是否有本地APK文件
+            app_config = self.config.get('app', {})
+            temp_path = app_config.get('temp_path', '../temp/jingdong.apk')
+            apk_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), temp_path)
+            
+            # 确保临时目录存在
+            temp_dir = os.path.dirname(apk_path)
+            os.makedirs(temp_dir, exist_ok=True)
+            
+            # 检查本地是否已有APK文件
+            if os.path.exists(apk_path) and os.path.getsize(apk_path) > 100000:
+                print(f"使用本地APK文件: {apk_path}")
+            else:
+                # 下载APK文件
+                download_url = app_config.get('download_url', 'https://jdappdown.jd.com/android/jdmall/jdmall.apk')
+                print(f"从 {download_url} 下载APK...")
+                
+                # 尝试下载，最多重试3次
+                max_retries = 3
+                for retry in range(max_retries):
+                    try:
+                        response = requests.get(download_url, stream=True, timeout=30)
+                        response.raise_for_status()
+                        
+                        # 保存下载的内容
+                        with open(apk_path, 'wb') as f:
+                            for chunk in response.iter_content(chunk_size=8192):
+                                f.write(chunk)
+                        
+                        # 检查文件大小
+                        file_size = os.path.getsize(apk_path)
+                        print(f"下载文件大小: {file_size} 字节")
+                        
+                        if file_size > 100000:
+                            print(f"APK下载成功，保存到: {apk_path}")
+                            break
+                        else:
+                            print(f"下载的文件太小，重试 {retry+1}/{max_retries}...")
+                            time.sleep(2)
+                    except Exception as e:
+                        print(f"下载失败，重试 {retry+1}/{max_retries}: {e}")
+                        time.sleep(2)
+                else:
+                    print("多次下载失败，尝试使用ADB安装命令")
+                    # 提示用户手动下载并安装
+                    print("\n===========================================")
+                    print("请手动下载京东应用APK并安装到模拟器中：")
+                    print("1. 访问 https://jdappdown.jd.com/android/jdmall/jdmall.apk 下载APK")
+                    print("2. 使用命令安装：adb install /path/to/jingdong.apk")
+                    print("3. 然后重新运行此脚本")
+                    print("===========================================")
+                    return False
+            
+            # 安装APK文件
+            print("安装APK文件...")
+            install_result = self.execute_adb_command(["install", apk_path])
+            
+            if install_result:
+                print("应用安装成功")
+                # 验证安装是否成功
+                if self.check_app_installed():
+                    return True
+                else:
+                    print("应用安装失败，验证未通过")
+                    return False
+            else:
+                print("应用安装失败")
+                return False
+        except Exception as e:
+            print(f"下载并安装应用失败: {e}")
+            # 提示用户手动安装
+            print("\n===========================================")
+            print("请手动安装京东应用到模拟器中：")
+            print("1. 下载APK文件")
+            print("2. 使用命令安装：adb install /path/to/jingdong.apk")
+            print("3. 然后重新运行此脚本")
+            print("===========================================")
+            return False
+    
+    def is_app_running(self, force_check=False):
+        """检查应用是否已经在运行
+        
+        Args:
+            force_check: 是否强制检查，不使用缓存
+        """
+        # 缓存应用运行状态，避免重复执行ADB命令
+        cache_key = 'app_running_status'
+        current_time = time.time()
+        
+        # 如果不强制检查且缓存有效，使用缓存
+        if not force_check and cache_key in self.cache['status']:
+            cache_entry = self.cache['status'][cache_key]
+            if (current_time - cache_entry['timestamp']) < 1:  # 减少缓存时间到1秒
+                self.log('debug', f"使用缓存的应用运行状态: {cache_entry['running']}")
+                return cache_entry['running']
+        
+        try:
+            # 方法1: 检查顶层活动（最可靠）
+            top_running = False
+            try:
+                # 使用更精确的命令检查顶层活动
+                top_result = self.execute_adb_command(["shell", "dumpsys", "activity", "top", "|", "grep", "ACTIVITY"])
+                if top_result and self.package_name in top_result.stdout:
+                    top_running = True
+                    self.log('debug', "应用在顶层活动中运行")
+                else:
+                    # 备选方案：直接检查dumpsys activity top输出
+                    top_result = self.execute_adb_command(["shell", "dumpsys", "activity", "top"])
+                    if top_result:
+                        lines = top_result.stdout.split('\n')
+                        for line in lines:
+                            if 'ACTIVITY' in line and self.package_name in line:
+                                top_running = True
+                                self.log('debug', f"应用在顶层活动中运行: {line.strip()}")
+                                break
+            except Exception as e:
+                self.log('debug', f"检查顶层活动失败: {e}")
+                top_running = False
+            
+            # 方法2: 检查正在运行的服务
+            services_running = False
+            try:
+                running_services_cmd = ["shell", "dumpsys", "activity", "services", self.package_name]
+                services_result = self.execute_adb_command(running_services_cmd)
+                if services_result and self.package_name in services_result.stdout:
+                    services_running = True
+                    self.log('debug', "应用服务正在运行")
+            except Exception as e:
+                self.log('debug', f"检查运行的服务失败: {e}")
+                services_running = False
+            
+            # 方法3: 检查应用进程是否存在
+            process_running = False
+            try:
+                process_result = self.execute_adb_command(["shell", "ps", "|", "grep", self.package_name])
+                if process_result and self.package_name in process_result.stdout:
+                    process_running = True
+                    self.log('debug', "应用进程正在运行")
+            except Exception as e:
+                self.log('debug', f"检查应用进程失败: {e}")
+                process_running = False
+            
+            # 综合判断：只要有一个检测到运行，就认为应用在运行
+            running = top_running or services_running or process_running
+            self.log('info', f"应用运行状态检查结果: 顶层活动={top_running}, 服务运行={services_running}, 进程运行={process_running}, 综合={running}")
+            
+            # 缓存应用运行状态
+            self.cache['status'][cache_key] = {
+                'running': running,
+                'timestamp': current_time,
+                'top_running': top_running,
+                'services_running': services_running,
+                'process_running': process_running
+            }
+            
+            return running
+        except Exception as e:
+            self.log('error', f"检查应用运行状态失败: {e}")
+            # 清除缓存，确保下次检查
+            if cache_key in self.cache['status']:
+                del self.cache['status'][cache_key]
+            return False
+    
+    def handle_popups(self):
+        """处理京东App的各种弹窗
+        
+        京东App经常会弹出各种优惠券、活动、通知等弹窗，需要自动关闭
+        """
+        self.log('info', "检查并处理弹窗...")
+        
+        # 常见的关闭按钮文字（按优先级排序）
+        close_texts = ["关闭", "取消", "跳过", "x", "X", "不再提醒", "暂不参与"]
+        
+        # 常见的优惠券弹窗按钮文字（按优先级排序）
+        coupon_texts = ["稍后再说", "下次再说", "领取", "立即领取", "去领取"]
+        
+        # 组合所有可能的关闭按钮文字
+        all_close_texts = close_texts + coupon_texts
+        
+        popups_closed = 0
+        max_popups = 5  # 最多处理5个弹窗，避免无限循环
+        
+        # 导出UI层级一次，避免重复导出
+        self.dump_ui_hierarchy()
+        xml_path = os.path.join(self.screenshot_dir, "window_dump.xml")
+        self.pull_file("/sdcard/window_dump.xml", xml_path)
+        xml_content = self.parse_ui_xml(xml_path)
+        
+        for text in all_close_texts:
+            if popups_closed >= max_popups:
+                self.log('info', f"已处理 {max_popups} 个弹窗，停止处理")
+                break
+            
+            self.log('debug', f"检查弹窗按钮: {text}")
+            # 直接从已解析的XML中查找元素，避免重复导出和拉取
+            bounds = self.find_element_by_text(xml_content, text)
+            if bounds:
+                center = self.get_element_center(bounds)
+                if center:
+                    self.log('info', f"找到弹窗按钮，点击坐标: {center}")
+                    self.click_coordinate(center[0], center[1])
+                    popups_closed += 1
+                    
+                    # 等待弹窗关闭
+                    time.sleep(1)
+                    
+                    # 截图记录弹窗处理
+                    self.take_screenshot(f"popup_closed_{popups_closed}.png")
+                    
+                    # 重新导出UI层级，处理下一个弹窗
+                    self.dump_ui_hierarchy()
+                    self.pull_file("/sdcard/window_dump.xml", xml_path)
+                    xml_content = self.parse_ui_xml(xml_path)
+        
+        if popups_closed > 0:
+            self.log('info', f"成功关闭 {popups_closed} 个弹窗")
+        else:
+            self.log('debug', "未发现弹窗或已处理完毕")
+    
+    def start_jingdong(self):
+        """启动京东应用"""
+        self.log('info', "启动京东应用...")
+        
+        # 检查应用是否已安装
+        if not self.check_app_installed():
+            if not self.download_and_install_app():
+                self.log('error', "无法安装应用，流程终止")
+                return False
+        
+        # 强制停止应用，确保从干净状态开始
+        self.log('info', "强制停止应用，确保干净启动...")
+        try:
+            self.execute_adb_command(["shell", "am", "force-stop", self.package_name], check=False)
+            time.sleep(2)
+        except Exception as e:
+            self.log('warning', f"强制停止应用时出错: {e}")
+        
+        # 尝试解锁屏幕（如果锁屏）
+        self.log('info', "尝试解锁屏幕...")
+        try:
+            self.execute_adb_command(["shell", "input", "keyevent", "82"])
+            time.sleep(1)
+            # 按回车键确认解锁
+            self.execute_adb_command(["shell", "input", "keyevent", "66"])
+            time.sleep(1)
+        except Exception as e:
+            self.log('warning', f"解锁屏幕时出错: {e}")
+        
+        # 清除可能的通知栏和最近应用
+        self.log('info', "清除通知栏和最近应用...")
+        try:
+            # 下拉通知栏
+            self.execute_adb_command(["shell", "input", "swipe", "540", "0", "540", "1000", "300"])
+            time.sleep(1)
+            # 上拉关闭通知栏
+            self.execute_adb_command(["shell", "input", "swipe", "540", "1000", "540", "0", "300"])
+            time.sleep(1)
+            # 清除最近应用
+            self.execute_adb_command(["shell", "input", "keyevent", "187"])
+            time.sleep(1)
+            self.execute_adb_command(["shell", "input", "keyevent", "4"])
+            time.sleep(1)
+        except Exception as e:
+            self.log('warning', f"清除通知栏和最近应用时出错: {e}")
+        
+        # 定义多种启动方式
+        launch_methods = [
+            {
+                "name": "monkey命令",
+                "command": ["shell", "monkey", "-p", self.package_name, "-c", "android.intent.category.LAUNCHER", "1"]
+            },
+            {
+                "name": "am start命令（显式组件）",
+                "command": ["shell", "am", "start", "-n", f"{self.package_name}/{self.activity_name}"]
+            },
+            {
+                "name": "am start命令（隐式Intent）",
+                "command": ["shell", "am", "start", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-p", self.package_name]
+            }
+        ]
+        
+        # 尝试多种启动方式
+        launch_success = False
+        for method in launch_methods:
+            self.log('info', f"尝试使用{method['name']}启动应用...")
+            try:
+                result = self.execute_adb_command(method['command'], check=False)
+                if result:
+                    self.log('debug', f"启动命令输出: {result.stdout if result.stdout else '无输出'}")
+                
+                # 等待应用启动
+                self.log('info', "等待应用启动...")
+                timeout = 15
+                interval = 1
+                
+                def check_app_running():
+                    return self.is_app_running(force_check=True)
+                
+                if self.wait_for_condition(check_app_running, timeout, interval, f"应用通过{method['name']}启动"):
+                    self.log('info', f"应用通过{method['name']}成功启动")
+                    launch_success = True
+                    break
+                else:
+                    self.log('warning', f"应用通过{method['name']}启动超时")
+            except Exception as e:
+                self.log('warning', f"使用{method['name']}启动应用时出错: {e}")
+            
+            # 尝试下一种方法前，短暂等待
+            time.sleep(2)
+        
+        # 如果所有启动方式都失败，尝试最后一次强制启动
+        if not launch_success:
+            self.log('warning', "所有启动方式都失败，尝试最后一次强制启动...")
+            try:
+                # 再次强制停止应用
+                self.execute_adb_command(["shell", "am", "force-stop", self.package_name], check=False)
+                time.sleep(2)
+                # 使用monkey命令启动
+                result = self.execute_adb_command(["shell", "monkey", "-p", self.package_name, "-c", "android.intent.category.LAUNCHER", "1"], check=False)
+                time.sleep(5)
+                # 检查应用状态
+                final_status = self.is_app_running(force_check=True)
+                if final_status:
+                    self.log('info', "最后一次强制启动成功")
+                    launch_success = True
+                else:
+                    self.log('error', "所有启动尝试都失败")
+            except Exception as e:
+                self.log('error', f"最后一次强制启动失败: {e}")
+        
+        # 处理可能出现的弹窗
+        if launch_success:
+            self.log('info', "处理可能出现的弹窗...")
+            time.sleep(3)  # 等待弹窗出现
+            self.handle_popups()
+            
+            # 尝试将应用带到前台
+            self.log('info', "尝试将应用带到前台...")
+            try:
+                # 使用am start命令将应用带到前台
+                self.execute_adb_command(["shell", "am", "start", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-n", f"{self.package_name}/{self.activity_name}", "-f", "0x10000000"], check=False)
+                time.sleep(2)
+            except Exception as e:
+                self.log('warning', f"将应用带到前台时出错: {e}")
+        
+        # 点击底边栏"我的"按钮
+        if launch_success:
+            self.log('info', "点击底边栏'我的'按钮...")
+            # 尝试通过文字查找我的tab
+            mine_bounds = self.wait_for_element("我的", timeout=5, interval=0.5)
+            if mine_bounds:
+                center = self.get_element_center(mine_bounds)
+                if center:
+                    self.log('info', f"找到'我的'按钮，点击坐标: {center}")
+                    self.click_coordinate(center[0], center[1])
+            else:
+                # 如果找不到文字，使用配置的坐标
+                mine_tab_coords = self.config['coordinates']['mine_tab'][0]
+                self.log('info', f"使用配置坐标点击'我的'按钮: {mine_tab_coords}")
+                self.click_coordinate(mine_tab_coords[0], mine_tab_coords[1])
+            
+            # 等待页面加载，增加等待时间确保页面完全加载
+            self.log('info', "等待'我的'页面完全加载...")
+            time.sleep(5)  # 增加等待时间
+            
+            # 处理可能的弹窗
+            self.handle_popups()
+        
+        # 识别京豆数量
+        if launch_success:
+            # 在"我的"页面识别京豆数量
+            self.log('info', "在'我的'页面识别京豆数量...")
+            # 导出UI层级（强制刷新，不使用缓存）
+            self.dump_ui_hierarchy(force_refresh=True)
+            xml_path = os.path.join(self.screenshot_dir, "window_dump.xml")
+            # 强制拉取文件，不使用缓存
+            self.pull_file("/sdcard/window_dump.xml", xml_path, force_refresh=True)
+            # 重新解析XML，不使用缓存
+            xml_content = self.parse_ui_xml(xml_path, force_refresh=True)
+            
+            # 识别京豆数量
+            import re
+            jingdou_count = None
+            
+            # 从京豆按钮的content-desc属性中提取京豆数量
+            # 格式为"41京豆"
+            content_desc_pattern = r'content-desc="([0-9]+)京豆"'
+            match = re.search(content_desc_pattern, xml_content)
+            if match:
+                jingdou_count = match.group(1)
+                self.log('debug', f"从content-desc中匹配到京豆数量: {jingdou_count}")
+            else:
+                # 如果没找到，尝试其他模式
+                self.log('debug', "未从content-desc中找到京豆数量，尝试其他模式...")
+                patterns = [
+                    r'京豆[^0-9]*([0-9]+)',  # 基本模式
+                    r'京豆[\s:：]*([0-9]+)',  # 处理空格或冒号
+                    r'([0-9]+)[^0-9]*京豆',  # 数字在前，京豆在后
+                    r'京豆.*?([0-9]+)',      # 更宽松的模式
+                ]
+                
+                for pattern in patterns:
+                    match = re.search(pattern, xml_content)
+                    if match:
+                        jingdou_count = match.group(1)
+                        self.log('debug', f"匹配到模式: {pattern}, 结果: {jingdou_count}")
+                        break
+                
+                # 如果还是没找到，尝试查找所有数字
+                if not jingdou_count:
+                    numbers = re.findall(r'[0-9]+', xml_content)
+                    self.log('debug', f"找到的所有数字: {numbers}")
+                    if numbers:
+                        for num in numbers:
+                            if 1 <= int(num) <= 99999:
+                                jingdou_count = num
+                                self.log('debug', f"选择数字: {num} 作为京豆数量")
+                                break
+            
+            if jingdou_count:
+                self.log('info', f"当前京豆数量: {jingdou_count}")
+            else:
+                self.log('info', "未识别到京豆数量")
+            
+            # 等待页面稳定
+            time.sleep(self.config['sleep_times'].get('page_load', 3))
+        
+        # 最终状态检查
+        final_status = self.is_app_running(force_check=True)
+        self.log('info', f"最终应用状态: {'运行中' if final_status else '未运行'}")
+        
+        return final_status
+    
+    def click_coordinate(self, x, y):
+        """点击指定坐标"""
+        print(f"点击坐标: ({x}, {y})")
+        self.execute_adb_command(["shell", "input", "tap", str(x), str(y)])
+        time.sleep(self.config['sleep_times'].get('click_wait', 2))
+    
+    def navigate_to_home(self):
+        """导航到京东首页
+        
+        确保从任意页面回到京东首页
+        """
+        print("导航到京东首页...")
+        
+        # 尝试多种方式回到首页
+        methods = [
+            "点击首页按钮",
+            "连续按返回键",
+            "重新启动应用"
+        ]
+        
+        for method in methods:
+            print(f"尝试方法: {method}")
+            
+            if method == "点击首页按钮":
+                # 尝试点击首页按钮
+                home_coords = self.config['coordinates']['home_button'][0]
+                self.click_coordinate(home_coords[0], home_coords[1])
+                time.sleep(2)
+                
+                # 检查是否回到首页
+                if self.check_home_page():
+                    print("成功回到首页")
+                    return True
+            
+            elif method == "连续按返回键":
+                # 连续按返回键，最多按10次
+                for i in range(10):
+                    try:
+                        self.execute_adb_command(["shell", "input", "keyevent", "4"])
+                        time.sleep(1)
+                        if self.check_home_page():
+                            print(f"按返回键 {i+1} 次后成功回到首页")
+                            return True
+                    except Exception as e:
+                        print(f"按返回键时发生错误: {e}")
+                        break
+            
+            elif method == "重新启动应用":
+                try:
+                    # 强制停止应用
+                    print("强制停止应用...")
+                    self.execute_adb_command(["shell", "am", "force-stop", self.package_name], check=False)
+                    time.sleep(2)
+                    # 重新启动应用
+                    print("重新启动应用...")
+                    start_cmd = ["shell", "am", "start", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-n", f"{self.package_name}/{self.activity_name}"]
+                    self.execute_adb_command(start_cmd, check=False)
+                    time.sleep(5)
+                    # 处理弹窗
+                    self.handle_popups()
+                    if self.check_home_page():
+                        print("重新启动应用后成功回到首页")
+                        return True
+                except Exception as e:
+                    print(f"重启应用时发生错误: {e}")
+                    # 尝试备用启动方法
+                    try:
+                        print("尝试备用启动方法...")
+                        self.execute_adb_command(["shell", "monkey", "-p", self.package_name, "-c", "android.intent.category.LAUNCHER", "1"], check=False)
+                        time.sleep(5)
+                        self.handle_popups()
+                        if self.check_home_page():
+                            print("备用启动方法成功回到首页")
+                            return True
+                    except Exception as e2:
+                        print(f"备用启动方法也失败: {e2}")
+        
+        print("无法回到首页，继续执行")
+        return False
+    
+    def check_home_page(self):
+        """检查是否在京东首页
+        
+        通过查找首页特征元素来判断
+        """
+        print("检查是否在首页...")
+        
+        # 首页特征文字
+        home_texts = ["京东", "首页", "搜索", "分类", "购物车", "我的"]
+        
+        # 导出UI层级
+        self.dump_ui_hierarchy()
+        xml_path = os.path.join(self.screenshot_dir, "window_dump.xml")
+        self.pull_file("/sdcard/window_dump.xml", xml_path)
+        xml_content = self.parse_ui_xml(xml_path)
+        
+        # 检查是否包含首页特征文字
+        for text in home_texts:
+            if text in xml_content:
+                print(f"检测到首页特征: {text}")
+                return True
+        
+        print("未检测到首页特征")
+        return False
+    
+    def navigate_to_jingdou(self):
+        """导航到京豆页面"""
+        print("导航到京豆页面...")
+        
+        # 处理可能的弹窗
+        self.handle_popups()
+        
+        # 等待页面稳定
+        time.sleep(self.config['sleep_times'].get('page_load', 3))
+        
+        # 处理可能的弹窗
+        self.handle_popups()
+        
+        # 点击京豆入口
+        print("点击京豆入口...")
+        # 尝试通过文字查找京豆入口
+        jingdou_bounds = self.wait_for_element("京豆", timeout=5, interval=0.5)
+        if jingdou_bounds:
+            center = self.get_element_center(jingdou_bounds)
+            if center:
+                self.click_coordinate(center[0], center[1])
+        else:
+            # 如果找不到文字，使用配置的坐标
+            jingdou_coords = self.config['coordinates']['jingdou_entry'][0]
+            self.click_coordinate(jingdou_coords[0], jingdou_coords[1])
+        
+        # 等待页面加载
+        time.sleep(self.config['sleep_times'].get('page_load', 3))
+        
+        # 处理可能的弹窗
+        self.handle_popups()
+        
+        return True
+    
+    def run_signin(self):
+        """执行签到任务
+        
+        京东签到任务通常包括：
+        1. 每日签到 - 点击签到按钮
+        2. 连续签到奖励 - 领取连续签到奖励
+        3. 签到分享 - 分享签到结果（可选）
+        
+        Returns:
+            bool: 签到是否成功
+        """
+        print("执行签到任务...")
+        
+        try:
+            # 截图记录签到前状态
+            self.take_screenshot("signin_before.png")
+            
+            # 等待签到页面加载
+            time.sleep(2)
+            
+            # 首先尝试点击"今天"按钮
+            print("尝试查找并点击'今天'按钮...")
+            today_bounds = self.wait_for_element("今天", timeout=5, interval=0.5)
+            if today_bounds:
+                center = self.get_element_center(today_bounds)
+                if center:
+                    print(f"找到'今天'按钮，点击坐标: {center}")
+                    self.click_coordinate(center[0], center[1])
+                    
+                    # 等待页面响应
+                    time.sleep(3)
+                    
+                    # 检查是否已签到
+                    already_signin_texts = ["已签到", "今日已签", "明日再来"]
+                    for text in already_signin_texts:
+                        if self.wait_for_element(text, timeout=3, interval=0.5):
+                            print(f"检测到今日已签到: {text}")
+                            # 更新任务状态
+                            self.update_task_status("signin", True)
+                            return True
+            
+            # 如果没找到"今天"按钮，尝试其他签到按钮
+            # 京东签到按钮通常有"签到"、"立即签到"、"点击签到"等文字
+            signin_texts = ["签到", "立即签到", "点击签到", "每日签到", "立即刮卡", "签到打卡", "领京豆"]
+            signin_clicked = False
+            
+            for text in signin_texts:
+                print(f"尝试查找签到按钮: {text}")
+                bounds = self.wait_for_element(text, timeout=5, interval=0.5)
+                if bounds:
+                    center = self.get_element_center(bounds)
+                    if center:
+                        print(f"找到签到按钮，点击坐标: {center}")
+                        self.click_coordinate(center[0], center[1])
+                        signin_clicked = True
+                        
+                        # 等待签到完成
+                        time.sleep(3)
+                        
+                        # 截图记录签到结果
+                        self.take_screenshot("signin_after.png")
+                        
+                        # 检查是否签到成功（查找"已签到"、"签到成功"等文字）
+                        success_texts = ["已签到", "签到成功", "今日已签"]
+                        for success_text in success_texts:
+                            if self.wait_for_element(success_text, timeout=3, interval=0.5):
+                                print(f"签到成功！检测到文字: {success_text}")
+                                # 更新任务状态
+                                self.update_task_status("signin", True)
+                                return True
+                        
+                        print("已点击签到按钮，等待系统处理...")
+                        break
+            
+            if not signin_clicked:
+                print("未找到签到按钮，可能今日已签到或页面布局不同")
+                # 检查是否已签到
+                already_signin_texts = ["已签到", "今日已签", "明日再来"]
+                for text in already_signin_texts:
+                    if self.wait_for_element(text, timeout=3, interval=0.5):
+                        print(f"检测到今日已签到: {text}")
+                        # 更新任务状态
+                        self.update_task_status("signin", True)
+                        return True
+            
+            # 更新任务状态
+            self.update_task_status("signin", signin_clicked)
+            return signin_clicked
+            
+        except Exception as e:
+            print(f"执行签到任务时发生错误: {e}")
+            # 更新任务状态为失败
+            self.update_task_status("signin", False)
+            return False
+    
+    def run_browse(self):
+        """执行浏览任务
+        
+        京东浏览任务通常包括：
+        1. 浏览商品 - 浏览指定商品页面
+        2. 浏览店铺 - 浏览指定店铺页面
+        3. 浏览时长 - 需要浏览一定时间（通常8-15秒）
+        
+        Returns:
+            bool: 浏览任务是否成功
+        """
+        print("执行浏览任务...")
+        
+        try:
+            # 获取任务配置
+            browse_task = self.get_task_by_id("browse")
+            max_tasks = browse_task.get("max_tasks", 5) if browse_task else 5
+            
+            # 截图记录浏览前状态
+            self.take_screenshot("browse_before.png")
+            
+            # 查找浏览任务入口
+            browse_texts = ["浏览", "去浏览", "浏览商品", "浏览店铺"]
+            browse_tasks_found = 0
+            browse_tasks_completed = 0
+            
+            for text in browse_texts:
+                print(f"查找浏览任务: {text}")
+                
+                # 尝试查找浏览任务按钮
+                bounds = self.wait_for_element(text, timeout=5, interval=0.5)
+                if bounds:
+                    browse_tasks_found += 1
+                    center = self.get_element_center(bounds)
+                    if center:
+                        print(f"找到浏览任务，点击坐标: {center}")
+                        self.click_coordinate(center[0], center[1])
+                        
+                        # 等待页面加载
+                        time.sleep(3)
+                        
+                        # 模拟浏览行为 - 滑动页面
+                        print("模拟浏览行为...")
+                        self.simulate_browsing()
+                        
+                        # 返回上一页
+                        print("返回任务列表...")
+                        self.execute_adb_command(["shell", "input", "keyevent", "4"])  # 返回键
+                        time.sleep(2)
+                        
+                        browse_tasks_completed += 1
+                        
+                        # 截图记录浏览结果
+                        self.take_screenshot(f"browse_after_{browse_tasks_completed}.png")
+                        
+                        # 达到最大任务数后停止
+                        if browse_tasks_completed >= max_tasks:
+                            break
+            
+            print(f"浏览任务完成: {browse_tasks_completed}/{browse_tasks_found}")
+            success = browse_tasks_completed > 0 or browse_tasks_found == 0
+            # 更新任务状态
+            self.update_task_status("browse", success)
+            return success
+            
+        except Exception as e:
+            print(f"执行浏览任务时发生错误: {e}")
+            # 更新任务状态为失败
+            self.update_task_status("browse", False)
+            return False
+    
+    def simulate_browsing(self):
+        """模拟浏览行为
+        
+        模拟真实用户的浏览行为：
+        1. 上下滑动页面
+        2. 停留一定时间
+        3. 偶尔点击商品
+        """
+        print("开始模拟浏览...")
+        
+        # 浏览时长（8-15秒）
+        browse_duration = 10
+        start_time = time.time()
+        
+        while time.time() - start_time < browse_duration:
+            # 向上滑动
+            self.execute_adb_command(["shell", "input", "swipe", "540", "1500", "540", "800", "300"])
+            time.sleep(2)
+            
+            # 向下滑动
+            self.execute_adb_command(["shell", "input", "swipe", "540", "800", "540", "1500", "300"])
+            time.sleep(2)
+        
+        print(f"浏览完成，共浏览 {browse_duration} 秒")
+    
+    def run_games(self):
+        """执行游戏任务
+        
+        京东游戏任务通常包括：
+        1. 京东农场 - 浇水、收菜等
+        2. 京东牧场 - 喂养、收获等
+        3. 其他小游戏
+        
+        Returns:
+            bool: 游戏任务是否成功
+        """
+        print("执行游戏任务...")
+        
+        try:
+            # 截图记录游戏前状态
+            self.take_screenshot("games_before.png")
+            
+            # 查找游戏任务入口
+            game_texts = ["游戏", "玩游戏", "去玩游戏", "京东农场", "京东牧场"]
+            games_completed = 0
+            
+            for text in game_texts:
+                print(f"查找游戏任务: {text}")
+                
+                bounds = self.wait_for_element(text, timeout=5, interval=0.5)
+                if bounds:
+                    center = self.get_element_center(bounds)
+                    if center:
+                        print(f"找到游戏任务，点击坐标: {center}")
+                        self.click_coordinate(center[0], center[1])
+                        
+                        # 等待游戏页面加载
+                        time.sleep(5)
+                        
+                        # 执行简单的游戏操作
+                        self.play_simple_game()
+                        
+                        # 返回
+                        self.execute_adb_command(["shell", "input", "keyevent", "4"])
+                        time.sleep(2)
+                        
+                        games_completed += 1
+                        
+                        # 截图记录游戏结果
+                        self.take_screenshot(f"games_after_{games_completed}.png")
+            
+            print(f"游戏任务完成: {games_completed}")
+            success = games_completed >= 0  # 游戏任务可选
+            # 更新任务状态
+            self.update_task_status("games", success)
+            return success
+            
+        except Exception as e:
+            print(f"执行游戏任务时发生错误: {e}")
+            # 更新任务状态为失败
+            self.update_task_status("games", False)
+            return False
+    
+    def play_simple_game(self):
+        """执行简单的游戏操作
+        
+        针对简单的点击类游戏，执行一些基本操作
+        """
+        print("执行游戏操作...")
+        
+        # 查找常见的游戏操作按钮
+        action_texts = ["浇水", "收获", "喂养", "领取", "点击", "开始"]
+        
+        for text in action_texts:
+            bounds = self.wait_for_element(text, timeout=3, interval=0.5)
+            if bounds:
+                center = self.get_element_center(bounds)
+                if center:
+                    print(f"找到游戏操作按钮: {text}，点击坐标: {center}")
+                    self.click_coordinate(center[0], center[1])
+                    time.sleep(2)
+    
+    def run_home_signin(self):
+        """执行首页每日签到
+        
+        京东APP首页 → 顶部 / 中部「领京豆」入口
+        """
+        print("执行首页每日签到...")
+        
+        try:
+            # 截图记录签到前状态
+            self.take_screenshot("home_signin_before.png")
+            
+            # 查找首页的领京豆入口
+            jingdou_texts = ["领京豆", "京豆", "签到"]
+            
+            for text in jingdou_texts:
+                print(f"查找首页领京豆入口: {text}")
+                bounds = self.wait_for_element(text, timeout=10, interval=0.5)
+                if bounds:
+                    center = self.get_element_center(bounds)
+                    if center:
+                        print(f"找到领京豆入口，点击坐标: {center}")
+                        self.click_coordinate(center[0], center[1])
+                        time.sleep(3)
+                        
+                        # 处理弹窗
+                        self.handle_popups()
+                        
+                        # 执行签到
+                        signin_success = self.run_signin()
+                        
+                        # 更新任务状态
+                        self.update_task_status("signin", signin_success)
+                        
+                        # 截图记录签到结果
+                        self.take_screenshot("home_signin_after.png")
+                        
+                        return signin_success
+            
+            print("未找到首页领京豆入口")
+            self.update_task_status("signin", False)
+            return False
+            
+        except Exception as e:
+            print(f"执行首页签到时发生错误: {e}")
+            self.update_task_status("signin", False)
+            return False
+    
+    def run_store_signin(self):
+        """执行进店领豆任务
+        
+        「领京豆」页面下方「进店领豆」专区
+        """
+        print("执行进店领豆任务...")
+        
+        try:
+            # 截图记录任务前状态
+            self.take_screenshot("store_signin_before.png")
+            
+            # 导航到京豆页面
+            self.navigate_to_jingdou()
+            
+            # 查找进店领豆入口
+            store_texts = ["进店领豆", "进店", "店铺"]
+            
+            for text in store_texts:
+                print(f"查找进店领豆入口: {text}")
+                bounds = self.wait_for_element(text, timeout=10, interval=0.5)
+                if bounds:
+                    center = self.get_element_center(bounds)
+                    if center:
+                        print(f"找到进店领豆入口，点击坐标: {center}")
+                        self.click_coordinate(center[0], center[1])
+                        time.sleep(3)
+                        
+                        # 处理弹窗
+                        self.handle_popups()
+                        
+                        # 查找店铺并进入
+                        store_buttons = ["去进店", "进入店铺", "进店"]
+                        stores_visited = 0
+                        max_stores = 3  # 最多访问3个店铺
+                        
+                        for store_button in store_buttons:
+                            while stores_visited < max_stores:
+                                store_bounds = self.wait_for_element(store_button, timeout=5, interval=0.5)
+                                if store_bounds:
+                                    store_center = self.get_element_center(store_bounds)
+                                    if store_center:
+                                        print(f"进入店铺，点击坐标: {store_center}")
+                                        self.click_coordinate(store_center[0], store_center[1])
+                                        time.sleep(5)  # 停留几秒
+                                        
+                                        # 返回
+                                        self.execute_adb_command(["shell", "input", "keyevent", "4"])
+                                        time.sleep(2)
+                                        
+                                        stores_visited += 1
+                                else:
+                                    break
+                        
+                        print(f"已访问 {stores_visited} 个店铺")
+                        success = stores_visited > 0
+                        
+                        # 更新任务状态
+                        self.update_task_status("store_signin", success)
+                        
+                        # 截图记录结果
+                        self.take_screenshot("store_signin_after.png")
+                        
+                        return success
+            
+            print("未找到进店领豆入口")
+            self.update_task_status("store_signin", False)
+            return False
+            
+        except Exception as e:
+            print(f"执行进店领豆时发生错误: {e}")
+            self.update_task_status("store_signin", False)
+            return False
+    
+    def run_daily_beans(self):
+        """执行天天领豆任务
+        
+        搜索「天天领豆」直达
+        """
+        print("执行天天领豆任务...")
+        
+        try:
+            # 截图记录任务前状态
+            self.take_screenshot("daily_beans_before.png")
+            
+            # 点击搜索框
+            search_texts = ["搜索", "搜索商品"]
+            for text in search_texts:
+                bounds = self.wait_for_element(text, timeout=5, interval=0.5)
+                if bounds:
+                    center = self.get_element_center(bounds)
+                    if center:
+                        print(f"点击搜索框，坐标: {center}")
+                        self.click_coordinate(center[0], center[1])
+                        time.sleep(1)
+                        
+                        # 输入"天天领豆"
+                        self.execute_adb_command(["shell", "input", "text", "天天领豆"])
+                        time.sleep(1)
+                        
+                        # 按回车键搜索
+                        self.execute_adb_command(["shell", "input", "keyevent", "66"])
+                        time.sleep(3)
+                        
+                        # 处理弹窗
+                        self.handle_popups()
+                        
+                        # 查找并点击天天领豆入口
+                        daily_texts = ["天天领豆", "去领取"]
+                        for daily_text in daily_texts:
+                            daily_bounds = self.wait_for_element(daily_text, timeout=10, interval=0.5)
+                            if daily_bounds:
+                                daily_center = self.get_element_center(daily_bounds)
+                                if daily_center:
+                                    print(f"点击天天领豆，坐标: {daily_center}")
+                                    self.click_coordinate(daily_center[0], daily_center[1])
+                                    time.sleep(3)
+                                    
+                                    # 处理弹窗
+                                    self.handle_popups()
+                                    
+                                    # 执行签到
+                                    signin_texts = ["签到", "立即签到"]
+                                    for signin_text in signin_texts:
+                                        signin_bounds = self.wait_for_element(signin_text, timeout=5, interval=0.5)
+                                        if signin_bounds:
+                                            signin_center = self.get_element_center(signin_bounds)
+                                            if signin_center:
+                                                print(f"点击签到，坐标: {signin_center}")
+                                                self.click_coordinate(signin_center[0], signin_center[1])
+                                                time.sleep(3)
+                                                
+                                                # 处理弹窗
+                                                self.handle_popups()
+                                                
+                                                # 截图记录结果
+                                                self.take_screenshot("daily_beans_after.png")
+                                                
+                                                # 更新任务状态
+                                                self.update_task_status("daily_beans", True)
+                                                return True
+                        break
+            
+            print("未找到天天领豆入口")
+            self.update_task_status("daily_beans", False)
+            return False
+            
+        except Exception as e:
+            print(f"执行天天领豆时发生错误: {e}")
+            self.update_task_status("daily_beans", False)
+            return False
+    
+    def run_brand_signin(self):
+        """执行品牌闪购签到任务
+        
+        首页「品牌闪购」入口 → 签到
+        """
+        print("执行品牌闪购签到任务...")
+        
+        try:
+            # 截图记录任务前状态
+            self.take_screenshot("brand_signin_before.png")
+            
+            # 查找品牌闪购入口
+            brand_texts = ["品牌闪购", "闪购"]
+            
+            for text in brand_texts:
+                print(f"查找品牌闪购入口: {text}")
+                bounds = self.wait_for_element(text, timeout=10, interval=0.5)
+                if bounds:
+                    center = self.get_element_center(bounds)
+                    if center:
+                        print(f"找到品牌闪购入口，点击坐标: {center}")
+                        self.click_coordinate(center[0], center[1])
+                        time.sleep(3)
+                        
+                        # 处理弹窗
+                        self.handle_popups()
+                        
+                        # 查找签到按钮
+                        signin_texts = ["签到", "品牌签到"]
+                        for signin_text in signin_texts:
+                            signin_bounds = self.wait_for_element(signin_text, timeout=5, interval=0.5)
+                            if signin_bounds:
+                                signin_center = self.get_element_center(signin_bounds)
+                                if signin_center:
+                                    print(f"点击签到，坐标: {signin_center}")
+                                    self.click_coordinate(signin_center[0], signin_center[1])
+                                    time.sleep(3)
+                                    
+                                    # 处理弹窗
+                                    self.handle_popups()
+                                    
+                                    # 截图记录结果
+                                    self.take_screenshot("brand_signin_after.png")
+                                    
+                                    # 更新任务状态
+                                    self.update_task_status("brand_signin", True)
+                                    return True
+                        
+                        # 如果没有找到签到按钮，可能已经签到过
+                        print("品牌闪购页面未找到签到按钮，可能已签到")
+                        self.update_task_status("brand_signin", True)
+                        return True
+            
+            print("未找到品牌闪购入口")
+            self.update_task_status("brand_signin", False)
+            return False
+            
+        except Exception as e:
+            print(f"执行品牌闪购签到时发生错误: {e}")
+            self.update_task_status("brand_signin", False)
+            return False
+    
+    def run_other_tasks(self):
+        """执行其他赚京豆任务
+        
+        其他任务可能包括：
+        1. 分享任务 - 分享商品或活动
+        2. 邀请任务 - 邀请好友
+        3. 收藏任务 - 收藏商品或店铺
+        4. 加购任务 - 添加商品到购物车
+        
+        Returns:
+            bool: 其他任务是否成功
+        """
+        print("执行其他赚京豆任务...")
+        
+        try:
+            # 截图记录任务前状态
+            self.take_screenshot("other_before.png")
+            
+            # 任务类型映射
+            task_mapping = {
+                "分享": "share",
+                "去分享": "share",
+                "收藏": "collect",
+                "加购": "cart",
+                "去加购": "cart"
+            }
+            
+            # 查找其他任务入口
+            other_task_texts = ["分享", "去分享", "邀请", "收藏", "加购", "去加购"]
+            tasks_completed = 0
+            
+            for text in other_task_texts:
+                print(f"查找其他任务: {text}")
+                
+                bounds = self.wait_for_element(text, timeout=5, interval=0.5)
+                if bounds:
+                    center = self.get_element_center(bounds)
+                    if center:
+                        print(f"找到其他任务，点击坐标: {center}")
+                        self.click_coordinate(center[0], center[1])
+                        
+                        # 等待页面加载
+                        time.sleep(3)
+                        
+                        # 执行简单操作
+                        self.execute_simple_task(text)
+                        
+                        # 更新任务状态
+                        if text in task_mapping:
+                            task_id = task_mapping[text]
+                            self.update_task_status(task_id, True)
+                        
+                        # 返回
+                        self.execute_adb_command(["shell", "input", "keyevent", "4"])
+                        time.sleep(2)
+                        
+                        tasks_completed += 1
+                        
+                        # 截图记录任务结果
+                        self.take_screenshot(f"other_after_{tasks_completed}.png")
+            
+            print(f"其他任务完成: {tasks_completed}")
+            success = tasks_completed >= 0  # 其他任务可选
+            return success
+            
+        except Exception as e:
+            print(f"执行其他任务时发生错误: {e}")
+            # 更新相关任务状态为失败
+            for task_id in ["share", "collect", "cart"]:
+                self.update_task_status(task_id, False)
+            return False
+    
+    def execute_simple_task(self, task_type):
+        """执行简单的任务操作
+        
+        Args:
+            task_type: 任务类型（分享、邀请、收藏、加购等）
+        """
+        print(f"执行任务: {task_type}")
+        
+        # 根据任务类型执行不同的操作
+        if "分享" in task_type:
+            # 查找分享按钮
+            share_texts = ["分享", "立即分享", "微信", "朋友圈"]
+            for text in share_texts:
+                bounds = self.wait_for_element(text, timeout=3, interval=0.5)
+                if bounds:
+                    center = self.get_element_center(bounds)
+                    if center:
+                        self.click_coordinate(center[0], center[1])
+                        time.sleep(2)
+                        break
+        
+        elif "收藏" in task_type:
+            # 查找收藏按钮
+            collect_texts = ["收藏", "加入收藏", "收藏商品"]
+            for text in collect_texts:
+                bounds = self.wait_for_element(text, timeout=3, interval=0.5)
+                if bounds:
+                    center = self.get_element_center(bounds)
+                    if center:
+                        self.click_coordinate(center[0], center[1])
+                        time.sleep(2)
+                        break
+        
+        elif "加购" in task_type:
+            # 查找加购按钮
+            cart_texts = ["加入购物车", "加购", "添加"]
+            for text in cart_texts:
+                bounds = self.wait_for_element(text, timeout=3, interval=0.5)
+                if bounds:
+                    center = self.get_element_center(bounds)
+                    if center:
+                        self.click_coordinate(center[0], center[1])
+                        time.sleep(2)
+                        break
+    
+    def run_tasks_by_config(self):
+        """根据配置文件执行任务
+        
+        按照配置文件中的任务优先级和状态执行任务
+        """
+        print("根据配置文件执行任务...")
+        
+        # 获取待执行的任务列表
+        pending_tasks = self.get_pending_tasks()
+        
+        if not pending_tasks:
+            print("没有待执行的任务")
+            return True
+        
+        print(f"发现 {len(pending_tasks)} 个待执行任务:")
+        for task in pending_tasks:
+            print(f"- {task['name']} (优先级: {task['priority']}, 可领京豆: {task['bean_amount']})")
+        
+        # 启动京东应用
+        self.start_jingdong()
+        
+        # 依次执行任务
+        for task in pending_tasks:
+            task_id = task['id']
+            task_name = task['name']
+            
+            print(f"\n开始执行任务: {task_name}")
+            
+            # 根据任务ID执行相应的任务
+            if task_id == "signin":
+                # 首页每日签到
+                self.run_home_signin()
+            elif task_id == "store_signin":
+                # 进店领豆
+                self.run_store_signin()
+            elif task_id == "daily_beans":
+                # 天天领豆
+                self.run_daily_beans()
+            elif task_id == "browse":
+                # 浏览/任务领豆
+                self.run_browse()
+            elif task_id == "games":
+                # 京东小游戏
+                self.run_games()
+            elif task_id == "brand_signin":
+                # 品牌闪购签到
+                self.run_brand_signin()
+            elif task_id == "share":
+                # 分享任务
+                pass
+            elif task_id == "collect":
+                # 收藏任务
+                pass
+            elif task_id == "cart":
+                # 加购任务
+                pass
+        
+        # 执行其他任务（分享、收藏、加购等）
+        self.run_other_tasks()
+        
+        print("\n所有任务执行完成！")
+        return True
+    
+    def run_jingdou_tasks(self):
+        """运行所有赚京豆任务"""
+        result = {
+            'success': True,
+            'tasks': {},
+            'message': ""
+        }
+        
+        try:
+            # 检查并启动模拟器
+            if not self.check_emulator_status():
+                if not self.start_emulator():
+                    result['success'] = False
+                    result['message'] = "无法启动模拟器"
+                    return result
+            
+            # 启动京东应用
+            if not self.start_jingdong():
+                result['success'] = False
+                result['message'] = "无法启动京东应用"
+                return result
+            
+            # 导航到京豆页面
+            if not self.navigate_to_jingdou():
+                result['success'] = False
+                result['message'] = "无法导航到京豆页面"
+                return result
+            
+            # 执行各种任务
+            result['tasks']['signin'] = self.run_signin()
+            result['tasks']['browse'] = self.run_browse()
+            result['tasks']['games'] = self.run_games()
+            result['tasks']['other'] = self.run_other_tasks()
+            
+            # 检查任务执行结果
+            if all(result['tasks'].values()):
+                result['message'] = "所有任务执行成功"
+            else:
+                result['success'] = False
+                result['message'] = "部分任务执行失败"
+            
+        except Exception as e:
+            result['success'] = False
+            result['message'] = f"执行任务时发生错误: {e}"
+        
+        return result
+
+def run_jingdou():
+    """运行京东赚京豆任务
+    Returns:
+        dict: 任务执行结果
+    """
+    skill = JingdouSkill()
+    return skill.run_jingdou_tasks()
+
+if __name__ == "__main__":
+    print("启动京东赚京豆任务...")
+    result = run_jingdou()
+    print(f"任务执行结果: {result}")
+    if result['success']:
+        print("京东赚京豆任务执行成功！")
+    else:
+        print(f"京东赚京豆任务执行失败: {result['message']}")

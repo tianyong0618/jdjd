@@ -14,6 +14,7 @@ class AdbController:
             config.get('log.level', 'info')
         )
         self.adb_path = self.find_adb()
+        self.device = self.config.get('general.adb_device', '')
     
     def find_adb(self) -> Optional[str]:
         common_paths = self.config.get('adb.common_paths', [])
@@ -37,7 +38,10 @@ class AdbController:
             self.logger.error("ADB不可用")
             return None
         
-        full_command = [self.adb_path] + command
+        full_command = [self.adb_path]
+        if self.device:
+            full_command += ['-s', self.device]
+        full_command += command
         
         try:
             self.logger.debug(f"执行ADB命令: {' '.join(full_command)}")
@@ -45,12 +49,11 @@ class AdbController:
                 full_command,
                 capture_output=capture_output,
                 text=True,
-                check=True
+                check=False
             )
+            if result.returncode != 0:
+                self.logger.warning(f"ADB命令返回非0: {result.returncode}, stderr: {result.stderr}")
             return result
-        except subprocess.CalledProcessError as e:
-            self.logger.error(f"ADB命令执行失败: {e}")
-            return None
         except Exception as e:
             self.logger.error(f"执行ADB命令时发生异常: {e}")
             return None

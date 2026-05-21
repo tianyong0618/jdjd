@@ -40,6 +40,25 @@ class TaskExecutor:
         
         ui_content = self.ui.get_current_ui()
         
+        # 检测是否已签到（显示"明天继续抽大奖"）
+        if '明天继续抽大奖' in ui_content or '明天再来' in ui_content or '连签' in ui_content:
+            self.logger.info("今天已签到过，返回成功")
+            return {"success": True, "message": "今天已签到"}
+        
+        # 检测权益中心的"立即领"按钮
+        onekey_keywords = ["立即领", "一键领取", "立即领取", "领取"]
+        for keyword in onekey_keywords:
+            bounds = self.ui.find_element_by_text(ui_content, keyword)
+            if bounds:
+                x = (bounds[0] + bounds[2]) // 2
+                y = (bounds[1] + bounds[3]) // 2
+                self.adb.execute(["shell", "input", "tap", str(x), str(y)])
+                time.sleep(3)
+                break
+        
+        # 检测签到卡片
+        ui_content = self.ui.get_current_ui()
+        
         signin_btn_keywords = ["签到领奖励", "签到", "立即签到"]
         for keyword in signin_btn_keywords:
             signin_btn_bounds = self.ui.find_element_by_text(ui_content, keyword)
@@ -50,20 +69,23 @@ class TaskExecutor:
                 time.sleep(3)
                 break
         
+        # 检测刮卡结果
         ui_content = self.ui.get_current_ui()
         
+        if '明天继续抽大奖' in ui_content or '明天再来' in ui_content:
+            self.logger.info("今天已签到过")
+            return {"success": True, "message": "今天已签到"}
+        
         self.logger.info("执行刮卡操作")
-        for _ in range(20):
-            self.adb.execute(["shell", "input", "tap", "540", "550"])
-            time.sleep(0.15)
-            self.adb.execute(["shell", "input", "tap", "900", "550"])
-            time.sleep(0.15)
-            self.adb.execute(["shell", "input", "tap", "720", "700"])
-            time.sleep(0.15)
-            self.adb.execute(["shell", "input", "tap", "400", "650"])
-            time.sleep(0.15)
-            self.adb.execute(["shell", "input", "tap", "1000", "650"])
-            time.sleep(0.15)
+        for _ in range(15):
+            self.adb.execute(["shell", "input", "swipe", "300", "500", "900", "500", "200"])
+            time.sleep(0.2)
+            self.adb.execute(["shell", "input", "swipe", "540", "400", "540", "700", "200"])
+            time.sleep(0.2)
+            self.adb.execute(["shell", "input", "swipe", "300", "400", "900", "700", "200"])
+            time.sleep(0.2)
+            self.adb.execute(["shell", "input", "swipe", "900", "500", "300", "500", "200"])
+            time.sleep(0.2)
         
         time.sleep(2)
         

@@ -19,25 +19,33 @@ class NavigationService:
         )
     
     def start_jingdong_app(self) -> bool:
-        """智能启动京东应用"""
         package_name = self.config.get('general.package_name')
+        activity_name = self.config.get('general.activity_name', f'{package_name}/.main.MainActivity')
         
-        # 强制启动应用，确保在前台运行
         self.logger.info("启动京东应用")
-        self.adb.execute(["shell", "monkey", "-p", package_name, "-c", "android.intent.category.LAUNCHER", "1"])
-        time.sleep(self.config.get('sleep_times.app_start', 10))
         
-        # 验证应用是否在前台
-        result = self.adb.execute(["shell", "dumpsys", "activity", "top"])
-        if result and package_name in result.stdout:
-            self.logger.info("京东应用已成功启动并在前台运行")
-            return True
-        else:
-            self.logger.error("京东应用启动失败或不在前台")
-            return False
+        self.adb.execute(["shell", "am", "force-stop", "com.android.browser"])
+        self.adb.execute(["shell", "am", "force-stop", "com.android.launcher"])
+        self.adb.execute(["shell", "am", "force-stop", package_name])
+        time.sleep(2)
+        
+        self.logger.info("使用monkey启动京东应用")
+        self.adb.execute(["shell", "monkey", "-p", package_name, "-c", "android.intent.category.LAUNCHER", "1"])
+        time.sleep(self.config.get('sleep_times.app_start', 15))
+        
+        for i in range(5):
+            result = self.adb.execute(["shell", "dumpsys", "activity", "activities"])
+            if result and package_name in result.stdout:
+                if 'com.android.browser' not in result.stdout[:1000]:
+                    self.logger.info("京东应用已成功启动并在前台运行")
+                    return True
+            time.sleep(2)
+        
+        self.logger.error("京东应用启动失败或不在前台")
+        return False
     
     def navigate_to_mine(self) -> bool:
-        """导航到我的页面"""
+        self.logger.info("导航到我的页面")
         self.logger.info("导航到我的页面")
         
         # 获取当前UI
@@ -68,7 +76,7 @@ class NavigationService:
         if not ui_content:
             return "unknown"
         
-        if '验证' in ui_content or '安全' in ui_content:
+        if '京东验证' in ui_content or '安全验证' in ui_content:
             return "verify"
         
         if "权益中心" in ui_content:
@@ -243,13 +251,19 @@ class NavigationService:
         ui_content = self.ui.get_current_ui()
         
         if ui_content:
-            if '验证' in ui_content or '安全' in ui_content:
-                self.logger.info("检测到安全验证页面，返回首页")
-                self.adb.execute(["shell", "input", "keyevent", "3"])
-                time.sleep(2)
-                self.adb.execute(["shell", "input", "keyevent", "3"])
-                time.sleep(2)
-                return
+            if '京东验证' in ui_content or '安全验证' in ui_content:
+                self.logger.info("检测到安全验证页面，点击快速验证")
+                verify_bounds = self.ui.find_element_by_text(ui_content, "快速验证")
+                if verify_bounds:
+                    x = (verify_bounds[0] + verify_bounds[2]) // 2
+                    y = (verify_bounds[1] + verify_bounds[3]) // 2
+                    self.adb.execute(["shell", "input", "tap", str(x), str(y)])
+                    time.sleep(5)
+                    return
+                else:
+                    self.adb.execute(["shell", "input", "keyevent", "4"])
+                    time.sleep(2)
+                    return
             
             verify_bounds = self.ui.find_element_by_text(ui_content, "快速验证")
             if verify_bounds:

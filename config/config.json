@@ -3,6 +3,7 @@
     "package_name": "com.jingdong.app.mall",
     "activity_name": "com.jingdong.app.mall.main.MainActivity",
     "emulator_name": "pingan",
+    "adb_device": "emulator-5554",
     "screenshot_dir": "../screenshots"
   },
   "adb": {
